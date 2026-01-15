@@ -790,14 +790,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
             button.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Voice Assistant")
             button.title = ""
         }
-        
+
         // Optionally show a subtle notification
         let notification = NSUserNotification()
         notification.title = "Recording Skipped"
         notification.informativeText = "Audio was too quiet to transcribe"
         NSUserNotificationCenter.default.deliver(notification)
     }
-    
+
+    func continuousTranscriptionDidOutputSentence(text: String) {
+        // Paste the completed sentence at cursor
+        pasteTextAtCursor(text)
+
+        // Show a subtle notification for each sentence
+        let notification = NSUserNotification()
+        notification.title = "Sentence Transcribed"
+        notification.informativeText = text.prefix(100) + (text.count > 100 ? "..." : "")
+        NSUserNotificationCenter.default.deliver(notification)
+    }
+
+    func continuousTranscriptionDidComplete() {
+        // Stop the processing indicator and reset UI
+        stopTranscriptionIndicator()
+    }
+
 }
 
 // Create and run the app

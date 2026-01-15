@@ -30,7 +30,22 @@ struct SettingsView: View {
             .padding()
             
             Divider()
-            
+
+            // Continuous Transcription Setting
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Enable continuous transcription", isOn: $modelState.continuousTranscription)
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+
+                Text("Stream transcription in real-time and output complete sentences as they are detected")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+            }
+
+            Divider()
+
             // Model Selection
             ScrollView {
                 VStack(spacing: 12) {

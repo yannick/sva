@@ -12,6 +12,8 @@ protocol AudioTranscriptionManagerDelegate: AnyObject {
     func transcriptionDidFail(error: String)
     func recordingWasCancelled()
     func recordingWasSkippedDueToSilence()
+    func continuousTranscriptionDidOutputSentence(text: String)
+    func continuousTranscriptionDidComplete()
 }
 
 class AudioTranscriptionManager {
@@ -30,7 +32,11 @@ class AudioTranscriptionManager {
     
     // Transcription state
     private var isTranscribing = false
-    
+    private var sentenceDetector = SentenceDetector()
+    private var continuousTranscriptionTask: Task<Void, Never>?
+    private var lastTranscribedSampleCount = 0
+    private let continuousChunkSize = 48000  // 3 seconds at 16kHz
+
     init() {
         setupAudioEngine()
         requestMicrophonePermission()
@@ -121,6 +127,8 @@ class AudioTranscriptionManager {
     func startRecording() {
         isStartingRecording = true
         audioBuffer.removeAll()
+        lastTranscribedSampleCount = 0
+        sentenceDetector.reset()
 
         // Create fresh audio engine to avoid state issues
         audioEngine = AVAudioEngine()
@@ -143,15 +151,15 @@ class AudioTranscriptionManager {
         audioEngine.prepare()
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
             guard let self = self else { return }
-            
+
             let channelData = buffer.floatChannelData?[0]
             let frameLength = Int(buffer.frameLength)
             let inputSampleRate = buffer.format.sampleRate
-            
+
             if let channelData = channelData {
                 // Collect raw samples
                 let samples = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
-                
+
                 // Resample to 16kHz if needed for WhisperKit
                 if inputSampleRate != self.sampleRate {
                     let ratio = Int(inputSampleRate / self.sampleRate)
@@ -160,7 +168,7 @@ class AudioTranscriptionManager {
                 } else {
                     self.audioBuffer.append(contentsOf: samples)
                 }
-                
+
                 // Calculate audio level
                 let rms = sqrt(channelData.withMemoryRebound(to: Float.self, capacity: frameLength) { ptr in
                     var sum: Float = 0
@@ -169,9 +177,9 @@ class AudioTranscriptionManager {
                     }
                     return sum / Float(frameLength)
                 })
-                
+
                 let db = 20 * log10(max(rms, 0.00001))
-                
+
                 DispatchQueue.main.async {
                     self.delegate?.audioLevelDidUpdate(db: db)
                 }
@@ -182,6 +190,13 @@ class AudioTranscriptionManager {
             try audioEngine.start()
             print("🎤 Recording started...")
             isStartingRecording = false
+
+            // Start continuous transcription if enabled
+            Task { @MainActor in
+                if ModelStateManager.shared.continuousTranscription {
+                    startContinuousTranscription()
+                }
+            }
         } catch {
             print("Failed to start audio engine: \(error)")
             isRecording = false
@@ -190,38 +205,57 @@ class AudioTranscriptionManager {
     }
     
     func stopRecording() {
+        // Stop continuous transcription if running
+        continuousTranscriptionTask?.cancel()
+        continuousTranscriptionTask = nil
+
         audioEngine.stop()
         inputNode.removeTap(onBus: 0)
-        
+
         // Remove Escape key monitor
         if let monitor = escapeKeyMonitor {
             NSEvent.removeMonitor(monitor)
             escapeKeyMonitor = nil
         }
-        
+
         print("⏹ Recording stopped")
         print("Captured \(audioBuffer.count) audio samples")
-        
-        // Process the recording
-        Task {
-            await processRecording()
+
+        // If continuous mode is enabled, flush any remaining text
+        Task { @MainActor in
+            if ModelStateManager.shared.continuousTranscription {
+                if let remaining = sentenceDetector.flush(), !remaining.isEmpty {
+                    let processed = TextReplacements.shared.processText(remaining)
+                    delegate?.continuousTranscriptionDidOutputSentence(text: processed)
+                }
+                // Notify that continuous transcription is complete
+                delegate?.continuousTranscriptionDidComplete()
+            } else {
+                // Process the recording normally
+                await processRecording()
+            }
         }
     }
     
     func cancelRecording() {
+        // Stop continuous transcription if running
+        continuousTranscriptionTask?.cancel()
+        continuousTranscriptionTask = nil
+        sentenceDetector.reset()
+
         isRecording = false
         audioEngine.stop()
         inputNode.removeTap(onBus: 0)
         audioBuffer.removeAll()
-        
+
         // Remove Escape key monitor
         if let monitor = escapeKeyMonitor {
             NSEvent.removeMonitor(monitor)
             escapeKeyMonitor = nil
         }
-        
+
         print("Recording cancelled")
-        
+
         delegate?.recordingWasCancelled()
     }
     
@@ -336,6 +370,100 @@ class AudioTranscriptionManager {
             print("Transcription error: \(error)")
             isTranscribing = false
             delegate?.transcriptionDidFail(error: "Transcription failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Continuous Transcription
+
+    private func startContinuousTranscription() {
+        print("🔄 Starting continuous transcription mode")
+
+        continuousTranscriptionTask = Task {
+            while !Task.isCancelled && isRecording {
+                // Wait for enough new audio to transcribe
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)  // Check every 1 second
+
+                // Check if we have enough new audio samples to transcribe
+                let newSamplesCount = audioBuffer.count - lastTranscribedSampleCount
+                if newSamplesCount >= continuousChunkSize {
+                    await transcribeNewChunk()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func transcribeNewChunk() async {
+        guard !audioBuffer.isEmpty else { return }
+        guard audioBuffer.count > lastTranscribedSampleCount else { return }
+
+        // Load model if not already loaded
+        if ModelStateManager.shared.loadedWhisperKit == nil {
+            if let selectedModel = ModelStateManager.shared.selectedModel {
+                _ = await ModelStateManager.shared.loadModel(selectedModel)
+            }
+        }
+
+        guard let whisperKit = ModelStateManager.shared.loadedWhisperKit else {
+            print("WhisperKit not initialized - please select and download a model in Settings")
+            return
+        }
+
+        // Get the new audio chunk
+        let chunkStart = lastTranscribedSampleCount
+        let chunkEnd = audioBuffer.count
+        let chunk = Array(audioBuffer[chunkStart..<chunkEnd])
+
+        // Update the last transcribed position
+        lastTranscribedSampleCount = chunkEnd
+
+        print("🔄 Transcribing chunk: \(chunk.count) samples (\(Double(chunk.count) / sampleRate)s)")
+
+        do {
+            let transcriptionResult = try await whisperKit.transcribe(
+                audioArray: chunk,
+                decodeOptions: DecodingOptions(
+                    verbose: false,
+                    task: .transcribe,
+                    language: "en",
+                    temperature: 0.0,
+                    temperatureFallbackCount: 3,
+                    sampleLength: 224,
+                    topK: 5,
+                    usePrefillPrompt: true,
+                    usePrefillCache: true,
+                    skipSpecialTokens: true,
+                    withoutTimestamps: true,
+                    clipTimestamps: [],
+                    suppressBlank: true,
+                    supressTokens: nil
+                )
+            )
+
+            if let firstResult = transcriptionResult.first {
+                let text = firstResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    print("📝 Chunk text: \"\(text)\"")
+
+                    // Add to sentence detector
+                    let completedSentences = sentenceDetector.addText(text + " ")
+
+                    // Output each completed sentence
+                    for sentence in completedSentences {
+                        let processed = TextReplacements.shared.processText(sentence)
+                        print("✅ Complete sentence: \"\(processed)\"")
+
+                        // Save to history
+                        TranscriptionHistory.shared.addEntry(processed)
+
+                        // Output the sentence
+                        delegate?.continuousTranscriptionDidOutputSentence(text: processed)
+                    }
+                }
+            }
+        } catch {
+            print("Continuous transcription chunk error: \(error)")
         }
     }
 }

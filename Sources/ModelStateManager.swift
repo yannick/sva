@@ -28,6 +28,12 @@ class ModelStateManager: ObservableObject {
             }
         }
     }
+    @Published var continuousTranscription: Bool = false {
+        didSet {
+            // Persist the continuous transcription setting
+            UserDefaults.standard.set(continuousTranscription, forKey: "continuousTranscription")
+        }
+    }
     @Published var modelLoadingStates: [String: ModelLoadingState] = [:]
     @Published var loadedWhisperKit: WhisperKit? = nil
     private var currentLoadingTask: Task<WhisperKit?, Never>? = nil
@@ -35,6 +41,8 @@ class ModelStateManager: ObservableObject {
     private init() {
         // Restore the selected model from UserDefaults
         self.selectedModel = UserDefaults.standard.string(forKey: "selectedWhisperModel")
+        // Restore continuous transcription setting
+        self.continuousTranscription = UserDefaults.standard.bool(forKey: "continuousTranscription")
     }
     
     func checkDownloadedModels() async {
