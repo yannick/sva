@@ -58,7 +58,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
     private var screenRecorder = ScreenRecorder()
     private var currentVideoURL: URL?
     private var videoTranscriber = VideoTranscriber()
-    
+
+    // Push-to-talk state
+    private var pushToTalkMonitor: Any?
+    private var isPushToTalkActive = false
+    private var savedContinuousTranscriptionState = false
+    private var rightAltWasPressed = false
+    private var pushToTalkTimeoutTimer: Timer?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Load environment variables
         loadEnvironmentVariables()
@@ -87,6 +94,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
         // Create menu
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Recording: Press Command+Option+Z", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Push-to-Talk: Hold Right Alt", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Gemini Audio Recording: Press Command+Option+X", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "History: Press Command+Option+A", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Read Selected Text: Press Command+Option+S", action: nil, keyEquivalent: ""))
@@ -110,6 +118,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
         // Set up keyboard shortcut handlers
         KeyboardShortcuts.onKeyUp(for: .startRecording) { [weak self] in
             guard let self = self else { return }
+
+            // Prevent toggle recording if push-to-talk is active
+            if self.isPushToTalkActive {
+                let notification = NSUserNotification()
+                notification.title = "Cannot Toggle Recording"
+                notification.informativeText = "Push-to-talk is currently active. Release Right Alt first."
+                NSUserNotificationCenter.default.deliver(notification)
+                print("⚠️ Blocked toggle recording - push-to-talk is active")
+                return
+            }
 
             // Prevent starting audio recording if screen recording is active
             if self.screenRecorder.recording {
@@ -149,6 +167,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
 
         KeyboardShortcuts.onKeyUp(for: .geminiAudioRecording) { [weak self] in
             guard let self = self else { return }
+
+            // Prevent Gemini recording if push-to-talk is active
+            if self.isPushToTalkActive {
+                let notification = NSUserNotification()
+                notification.title = "Cannot Start Gemini Recording"
+                notification.informativeText = "Push-to-talk is currently active. Release Right Alt first."
+                NSUserNotificationCenter.default.deliver(notification)
+                print("⚠️ Blocked Gemini recording - push-to-talk is active")
+                return
+            }
 
             // Prevent starting Gemini audio recording if screen recording is active
             if self.screenRecorder.recording {
@@ -211,6 +239,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
                     _ = await ModelStateManager.shared.loadModel(selectedModel)
                 }
             }
+
+        // Set up push-to-talk monitor for Right Alt key
+        setupPushToTalkMonitor()
+
+        // Set up system sleep notification observer
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
     }
     
 
@@ -235,7 +274,165 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
         }
         unifiedWindow?.showWindow(tab: .statistics)
     }
-    
+
+    // MARK: - Push-to-Talk Methods
+
+    private func setupPushToTalkMonitor() {
+        pushToTalkMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            guard let self = self else { return }
+
+            // Right Alt key code is 61
+            if event.keyCode == 61 {
+                let rightAltPressed = event.modifierFlags.contains(.option)
+
+                // Only process if state changed
+                if rightAltPressed && !self.rightAltWasPressed {
+                    // RIGHT ALT PRESSED - START RECORDING
+                    self.rightAltWasPressed = true
+                    DispatchQueue.main.async {
+                        self.handlePushToTalkStart()
+                    }
+                } else if !rightAltPressed && self.rightAltWasPressed {
+                    // RIGHT ALT RELEASED - STOP RECORDING
+                    self.rightAltWasPressed = false
+                    DispatchQueue.main.async {
+                        self.handlePushToTalkStop()
+                    }
+                }
+            }
+        }
+
+        print("✅ Push-to-talk monitor setup for Right Alt key (code 61)")
+    }
+
+    @MainActor
+    private func handlePushToTalkStart() {
+        // Prevent starting if already in push-to-talk mode
+        if isPushToTalkActive {
+            return
+        }
+
+        // Mutex check: Prevent if screen recording is active
+        if screenRecorder.recording {
+            let notification = NSUserNotification()
+            notification.title = "Cannot Start Push-to-Talk"
+            notification.informativeText = "Screen recording is currently active. Stop it first with Cmd+Option+C"
+            NSUserNotificationCenter.default.deliver(notification)
+            print("⚠️ Blocked push-to-talk - screen recording is active")
+            return
+        }
+
+        // Mutex check: Prevent if Gemini recording is active
+        if geminiAudioManager.isRecording {
+            let notification = NSUserNotification()
+            notification.title = "Cannot Start Push-to-Talk"
+            notification.informativeText = "Gemini audio recording is currently active. Stop it first with Cmd+Option+X"
+            NSUserNotificationCenter.default.deliver(notification)
+            print("⚠️ Blocked push-to-talk - Gemini recording is active")
+            return
+        }
+
+        // Mutex check: Prevent if WhisperKit toggle recording is active
+        if audioManager.isRecording {
+            let notification = NSUserNotification()
+            notification.title = "Cannot Start Push-to-Talk"
+            notification.informativeText = "WhisperKit recording is already active. Stop it first with Cmd+Option+Z"
+            NSUserNotificationCenter.default.deliver(notification)
+            print("⚠️ Blocked push-to-talk - WhisperKit toggle recording is active")
+            return
+        }
+
+        // Save and disable continuous transcription
+        savedContinuousTranscriptionState = ModelStateManager.shared.continuousTranscription
+        if savedContinuousTranscriptionState {
+            ModelStateManager.shared.continuousTranscription = false
+            print("🔄 Temporarily disabled continuous transcription for push-to-talk")
+        }
+
+        // Mark as active BEFORE starting recording (prevents race conditions)
+        isPushToTalkActive = true
+
+        // Clear any previous processing indicator
+        stopTranscriptionIndicator()
+
+        // Start recording using WhisperKit
+        audioManager.startRecording()
+
+        // Set up a safety timeout (5 minutes max recording)
+        pushToTalkTimeoutTimer?.invalidate()
+        pushToTalkTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            Task { @MainActor in
+                if self.isPushToTalkActive {
+                    print("⚠️ Push-to-talk timeout reached (5 minutes) - forcing stop")
+                    self.handlePushToTalkStop()
+
+                    let notification = NSUserNotification()
+                    notification.title = "Push-to-Talk Auto-Stopped"
+                    notification.informativeText = "Recording was automatically stopped after 5 minutes"
+                    NSUserNotificationCenter.default.deliver(notification)
+                }
+            }
+        }
+
+        print("🎤 Push-to-talk STARTED (Right Alt pressed)")
+    }
+
+    @MainActor
+    private func handlePushToTalkStop() {
+        // Only stop if push-to-talk is active
+        guard isPushToTalkActive else {
+            return
+        }
+
+        // Stop the recording
+        audioManager.stopRecording()
+
+        // Restore continuous transcription state
+        if savedContinuousTranscriptionState {
+            ModelStateManager.shared.continuousTranscription = true
+            print("🔄 Restored continuous transcription setting")
+        }
+
+        // Mark as inactive
+        isPushToTalkActive = false
+
+        // Invalidate timeout timer
+        pushToTalkTimeoutTimer?.invalidate()
+        pushToTalkTimeoutTimer = nil
+
+        print("🎤 Push-to-talk STOPPED (Right Alt released)")
+    }
+
+    @objc private func handleSystemWillSleep(_ notification: Notification) {
+        // If push-to-talk is active when system sleeps, stop it
+        Task { @MainActor in
+            if isPushToTalkActive {
+                print("💤 System sleeping - stopping push-to-talk recording")
+                handlePushToTalkStop()
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Clean up push-to-talk monitor
+        if let monitor = pushToTalkMonitor {
+            NSEvent.removeMonitor(monitor)
+            pushToTalkMonitor = nil
+        }
+
+        // If push-to-talk is active, stop recording gracefully
+        Task { @MainActor in
+            if isPushToTalkActive {
+                handlePushToTalkStop()
+            }
+        }
+
+        print("🛑 App terminating - cleaned up push-to-talk state")
+    }
+
+    // MARK: - Other Methods
+
     func handleReadSelectedTextToggle() {
         // If currently playing, stop the audio
         if isCurrentlyPlaying {
@@ -248,6 +445,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, AudioTranscriptionManagerDel
     }
 
     func toggleScreenRecording() {
+        // Prevent starting screen recording if push-to-talk is active
+        if !screenRecorder.recording && isPushToTalkActive {
+            let notification = NSUserNotification()
+            notification.title = "Cannot Start Screen Recording"
+            notification.informativeText = "Push-to-talk is currently active. Release Right Alt first."
+            NSUserNotificationCenter.default.deliver(notification)
+            print("⚠️ Blocked screen recording - push-to-talk is active")
+            return
+        }
+
         // Prevent starting screen recording if audio recording is active
         if !screenRecorder.recording && audioManager.isRecording {
             let notification = NSUserNotification()
